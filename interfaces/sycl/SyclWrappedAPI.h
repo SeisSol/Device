@@ -177,7 +177,7 @@ class ConcreteAPI : public AbstractAPI {
 
   std::vector<GraphDetails> graphs;
 
-  void freeMem(void* devPtr);
+  void freeMem(void* devPtr, bool unified = false);
 
   void initDevices();
 

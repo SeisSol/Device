@@ -113,6 +113,9 @@ class ConcreteAPI : public AbstractAPI {
   void setupPrinting(int rank) override;
 
   private:
+  // Drops the allocation from the bookkeeping and returns its size.
+  size_t forgetAllocation(void* devPtr);
+
   device::StatusT status{false};
 
   std::vector<hipDeviceProp_t> properties;
@@ -132,7 +135,7 @@ class ConcreteAPI : public AbstractAPI {
   std::vector<GraphDetails> graphs;
 
   Statistics statistics{};
-  std::unordered_map<void*, size_t> memToSizeMap{{nullptr, 0}};
+  std::unordered_map<void*, size_t> memToSizeMap;
 
   int priorityLeast{0};
   int priorityGreatest{0};
