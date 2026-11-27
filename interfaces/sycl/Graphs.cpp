@@ -26,9 +26,13 @@ using namespace device;
  *    syncGraph(graph)                   // 2
  * */
 
+// Graphs are only offered where allocations are stream-ordered as well. Recorded work usually
+// takes scratch memory through allocMemAsync/freeMemAsync; without the async allocation
+// extension, freeMemAsync has to wait for the queue - which is an error while it records - and
+// freeing right away would leave the graph with memory that is gone by the time it runs.
 bool ConcreteAPI::isCapableOfGraphCapturing() {
 #ifdef DEVICE_USE_GRAPH_CAPTURING_ONEAPI_EXT
-  return true;
+  return this->currentContext()->asyncMemoryAlloc;
 #else
   return false;
 #endif
@@ -37,6 +41,11 @@ bool ConcreteAPI::isCapableOfGraphCapturing() {
 DeviceGraphHandle ConcreteAPI::streamBeginCapture(std::vector<void*>& streamPtrs) {
   auto handle = DeviceGraphHandle();
 #ifdef DEVICE_USE_GRAPH_CAPTURING_ONEAPI_EXT
+  if (!isCapableOfGraphCapturing()) {
+    // like the backends without graph support: nothing is recorded, and the work runs
+    return handle;
+  }
+
   std::vector<sycl::queue> queues;
 
   for (auto* streamPtr : streamPtrs) {
@@ -62,6 +71,10 @@ DeviceGraphHandle ConcreteAPI::streamBeginCapture(std::vector<void*>& streamPtrs
 
 void ConcreteAPI::streamEndCapture(DeviceGraphHandle handle) {
 #ifdef DEVICE_USE_GRAPH_CAPTURING_ONEAPI_EXT
+  if (!handle.isInitialized()) {
+    // nothing was recorded (see streamBeginCapture)
+    return;
+  }
   std::lock_guard guard(apiMutex);
   auto& graphInstance = graphs[handle.getGraphId()];
   graphInstance.graph.end_recording();
