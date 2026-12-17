@@ -30,6 +30,8 @@ int blockcount(F&& func, int blocksize = internals::DefaultBlockDim);
 #if defined(__ACPP__) || (defined(SYCL_LANGUAGE_VERSION) && defined(__INTEL_LLVM_COMPILER))
 #define DEVICE_DEVICEFUNC inline
 #define DEVICE_HOSTDEVICEFUNC
+// (see the batched algorithms below: under SYCL, a lane past the end of an element skips its loads)
+constexpr bool ClampChunkLoads = false;
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   __builtin_nontemporal_store(value, location);
@@ -50,6 +52,7 @@ using LocalInt2 = __attribute__((vector_size(8))) int;
 #elif defined(__CUDACC__) || (defined(__HIP_PLATFORM_NVIDIA__) && defined(__HIP__))
 #define DEVICE_DEVICEFUNC __device__ __forceinline__
 #define DEVICE_HOSTDEVICEFUNC __host__ __device__
+constexpr bool ClampChunkLoads = true;
 
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
@@ -85,6 +88,7 @@ using LocalInt2 = int2;
 #elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP__)
 #define DEVICE_DEVICEFUNC __device__ __forceinline__
 #define DEVICE_HOSTDEVICEFUNC __host__ __device__
+constexpr bool ClampChunkLoads = true;
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   __builtin_nontemporal_store(value, location);
@@ -119,6 +123,7 @@ using LocalInt2 = __attribute__((vector_size(8))) int;
 #else
 #define DEVICE_DEVICEFUNC
 #define DEVICE_HOSTDEVICEFUNC
+constexpr bool ClampChunkLoads = true;
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   *location = value;
@@ -237,9 +242,13 @@ DEVICE_DEVICEFUNC void imemset(void* dst, std::size_t count, int local, std::siz
  * A lane of a group loads a chunk of its values before it stores any of them. In a loop that
  * stores each value right after its load, the next load has to wait for the store, since the
  * destination may alias the source; an element then takes a memory round trip per step of the
- * group, and the lines of an element arrive one after another. The loads of a chunk are not
- * guarded: a lane past the end of the element loads its last value again, and only the stores
- * check the end (with guarded loads, the compiler issued them one by one in some variants).
+ * group, and the lines of an element arrive one after another. Under CUDA and HIP, the loads of a
+ * chunk are not guarded: a lane past the end of the element loads its last value again, and only
+ * the stores check the end (with guarded loads, nvcc issued them one by one in some variants).
+ * Under SYCL they are guarded (ClampChunkLoads): on an Intel GPU, a streaming load goes to memory
+ * uncached, so the lanes past the end would load one address from memory again and again (a copy
+ * of 2016 floats per element took 3.9x the time of a work-group per element on a PVC), while a
+ * masked load costs nothing.
  */
 constexpr std::size_t WarpElementBytes = 4096;
 constexpr std::size_t MediumElementBytes = 32768;
@@ -317,7 +326,12 @@ DEVICE_DEVICEFUNC void groupCopyAs(void* dst, const void* src, std::size_t count
     T values[Chunk];
 #pragma unroll
     for (int k = 0; k < Chunk; ++k) {
-      values[k] = ntload(&source[chunkLoadIndex<GroupSize>(base, k, lane, count)]);
+      if constexpr (ClampChunkLoads) {
+        values[k] = ntload(&source[chunkLoadIndex<GroupSize>(base, k, lane, count)]);
+      } else {
+        const auto index = chunkIndex<GroupSize>(base, k, lane);
+        values[k] = index < count ? ntload(&source[index]) : T{};
+      }
     }
 #pragma unroll
     for (int k = 0; k < Chunk; ++k) {
@@ -376,9 +390,15 @@ DEVICE_DEVICEFUNC void groupAccumulate(T* dst, const T* src, std::size_t count, 
     T sources[Chunk];
 #pragma unroll
     for (int k = 0; k < Chunk; ++k) {
-      const auto index = chunkLoadIndex<GroupSize>(base, k, lane, count);
-      targets[k] = groupLoad<Streaming>(&dst[index]);
-      sources[k] = groupLoad<Streaming>(&src[index]);
+      if constexpr (ClampChunkLoads) {
+        const auto index = chunkLoadIndex<GroupSize>(base, k, lane, count);
+        targets[k] = groupLoad<Streaming>(&dst[index]);
+        sources[k] = groupLoad<Streaming>(&src[index]);
+      } else {
+        const auto index = chunkIndex<GroupSize>(base, k, lane);
+        targets[k] = index < count ? groupLoad<Streaming>(&dst[index]) : T{};
+        sources[k] = index < count ? groupLoad<Streaming>(&src[index]) : T{};
+      }
     }
 #pragma unroll
     for (int k = 0; k < Chunk; ++k) {
