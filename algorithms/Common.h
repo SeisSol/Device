@@ -32,6 +32,11 @@ int blockcount(F&& func, int blocksize = internals::DefaultBlockDim);
 #define DEVICE_HOSTDEVICEFUNC
 // (see the batched algorithms below: under SYCL, a lane past the end of an element skips its loads)
 constexpr bool ClampChunkLoads = false;
+// the pointer as one into global memory (only HIP on AMD GPUs tells the compiler so)
+template <typename T>
+DEVICE_DEVICEFUNC T* asGlobal(T* pointer) {
+  return pointer;
+}
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   __builtin_nontemporal_store(value, location);
@@ -53,6 +58,11 @@ using LocalInt2 = __attribute__((vector_size(8))) int;
 #define DEVICE_DEVICEFUNC __device__ __forceinline__
 #define DEVICE_HOSTDEVICEFUNC __host__ __device__
 constexpr bool ClampChunkLoads = true;
+// the pointer as one into global memory (only HIP on AMD GPUs tells the compiler so)
+template <typename T>
+DEVICE_DEVICEFUNC T* asGlobal(T* pointer) {
+  return pointer;
+}
 
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
@@ -89,6 +99,24 @@ using LocalInt2 = int2;
 #define DEVICE_DEVICEFUNC __device__ __forceinline__
 #define DEVICE_HOSTDEVICEFUNC __host__ __device__
 constexpr bool ClampChunkLoads = true;
+// the pointer as one into global memory: the batched algorithms take their element pointers from
+// tables, so the compiler cannot tell where they point and takes flat instructions, which also
+// count on the LDS counter; at every guarded store, their waits then fall back to zero (on gfx90a,
+// each store waited for the one before it). Global instructions count on the memory counter alone.
+template <typename T>
+DEVICE_DEVICEFUNC __attribute__((address_space(1))) T* asGlobal(T* pointer) {
+  return (__attribute__((address_space(1))) T*)pointer;
+}
+
+template <typename T>
+DEVICE_DEVICEFUNC void ntstore(__attribute__((address_space(1))) T* location, T value) {
+  __builtin_nontemporal_store(value, location);
+}
+
+template <typename T>
+DEVICE_DEVICEFUNC T ntload(const __attribute__((address_space(1))) T* location) {
+  return __builtin_nontemporal_load(location);
+}
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   __builtin_nontemporal_store(value, location);
@@ -124,6 +152,11 @@ using LocalInt2 = __attribute__((vector_size(8))) int;
 #define DEVICE_DEVICEFUNC
 #define DEVICE_HOSTDEVICEFUNC
 constexpr bool ClampChunkLoads = true;
+// the pointer as one into global memory (only HIP on AMD GPUs tells the compiler so)
+template <typename T>
+DEVICE_DEVICEFUNC T* asGlobal(T* pointer) {
+  return pointer;
+}
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   *location = value;
@@ -320,8 +353,8 @@ DEVICE_DEVICEFUNC std::size_t chunkLoadIndex(std::size_t base, int k, int lane, 
 // copies count values of T within a group, a chunk of them per lane at a time
 template <typename T, int GroupSize, int Chunk>
 DEVICE_DEVICEFUNC void groupCopyAs(void* dst, const void* src, std::size_t count, int lane) {
-  auto* target = reinterpret_cast<T*>(dst);
-  const auto* source = reinterpret_cast<const T*>(src);
+  auto target = asGlobal(reinterpret_cast<T*>(dst));
+  auto source = asGlobal(reinterpret_cast<const T*>(src));
   for (std::size_t base = 0; base < count; base += static_cast<std::size_t>(GroupSize) * Chunk) {
     T values[Chunk];
 #pragma unroll
@@ -362,8 +395,8 @@ DEVICE_DEVICEFUNC void groupCopy(void* dst, const void* src, std::size_t bytes, 
 
 // a load and a store, non-temporal if Streaming (the CUDA and HIP kernels of accumulate and fill
 // have always streamed, the SYCL ones not)
-template <bool Streaming, typename T>
-DEVICE_DEVICEFUNC T groupLoad(const T* location) {
+template <bool Streaming, typename P>
+DEVICE_DEVICEFUNC auto groupLoad(P location) {
   if constexpr (Streaming) {
     return ntload(location);
   } else {
@@ -371,8 +404,8 @@ DEVICE_DEVICEFUNC T groupLoad(const T* location) {
   }
 }
 
-template <bool Streaming, typename T>
-DEVICE_DEVICEFUNC void groupStore(T* location, T value) {
+template <bool Streaming, typename P, typename T>
+DEVICE_DEVICEFUNC void groupStore(P location, T value) {
   if constexpr (Streaming) {
     ntstore(location, value);
   } else {
@@ -384,6 +417,8 @@ DEVICE_DEVICEFUNC void groupStore(T* location, T value) {
 // operand at a time
 template <typename T, int GroupSize, bool Streaming>
 DEVICE_DEVICEFUNC void groupAccumulate(T* dst, const T* src, std::size_t count, int lane) {
+  auto target = asGlobal(dst);
+  auto source = asGlobal(src);
   constexpr int Chunk = sizeof(T) >= 32 ? 1 : static_cast<int>(32 / sizeof(T));
   for (std::size_t base = 0; base < count; base += static_cast<std::size_t>(GroupSize) * Chunk) {
     T targets[Chunk];
@@ -392,19 +427,19 @@ DEVICE_DEVICEFUNC void groupAccumulate(T* dst, const T* src, std::size_t count, 
     for (int k = 0; k < Chunk; ++k) {
       if constexpr (ClampChunkLoads) {
         const auto index = chunkLoadIndex<GroupSize>(base, k, lane, count);
-        targets[k] = groupLoad<Streaming>(&dst[index]);
-        sources[k] = groupLoad<Streaming>(&src[index]);
+        targets[k] = groupLoad<Streaming>(&target[index]);
+        sources[k] = groupLoad<Streaming>(&source[index]);
       } else {
         const auto index = chunkIndex<GroupSize>(base, k, lane);
-        targets[k] = index < count ? groupLoad<Streaming>(&dst[index]) : T{};
-        sources[k] = index < count ? groupLoad<Streaming>(&src[index]) : T{};
+        targets[k] = index < count ? groupLoad<Streaming>(&target[index]) : T{};
+        sources[k] = index < count ? groupLoad<Streaming>(&source[index]) : T{};
       }
     }
 #pragma unroll
     for (int k = 0; k < Chunk; ++k) {
       const auto index = chunkIndex<GroupSize>(base, k, lane);
       if (index < count) {
-        groupStore<Streaming>(&dst[index], targets[k] + sources[k]);
+        groupStore<Streaming>(&target[index], targets[k] + sources[k]);
       }
     }
   }
@@ -413,9 +448,10 @@ DEVICE_DEVICEFUNC void groupAccumulate(T* dst, const T* src, std::size_t count, 
 // sets count values of dst to value within a group
 template <typename T, int GroupSize, bool Streaming>
 DEVICE_DEVICEFUNC void groupFill(T* dst, T value, std::size_t count, int lane) {
+  auto target = asGlobal(dst);
 #pragma unroll 4
   for (std::size_t index = lane; index < count; index += GroupSize) {
-    groupStore<Streaming>(&dst[index], value);
+    groupStore<Streaming>(&target[index], value);
   }
 }
 
