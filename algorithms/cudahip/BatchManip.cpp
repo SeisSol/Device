@@ -27,6 +27,13 @@ dim3 groupGrid(K&& kernel, std::size_t numElements) {
   return dim3(static_cast<unsigned>(std::min(resident, needed)), 1, 1);
 }
 
+// the blocks of a kernel the device keeps resident, as the group size of a launch asks for them
+// (blockcount keeps one count per kernel signature, which the group sizes of a kernel share)
+template <typename K>
+std::size_t residentBlocks(K&& kernel) {
+  return static_cast<std::size_t>(blockcount(std::forward<K>(kernel)));
+}
+
 // the first element of the calling thread's group, the step to its next one, and its lane
 template <int GroupSize>
 __device__ __forceinline__ std::size_t groupElement() {
@@ -67,13 +74,14 @@ void Algorithms::streamBatchedDataI(const void** baseSrcPtr,
                                     size_t numElements,
                                     void* streamPtr) {
   auto stream = reinterpret_cast<internals::DeviceStreamT>(streamPtr);
-  withGroupSize(elementSize, [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    dim3 block(device::internals::DefaultBlockDim, 1, 1);
-    dim3 grid = groupGrid<GroupSize>(kernel_streamBatchedData<GroupSize>, numElements);
-    kernel_streamBatchedData<GroupSize>
-        <<<grid, block, 0, stream>>>(baseSrcPtr, baseDstPtr, elementSize, numElements);
-  });
+  withGroupSize(
+      elementSize, numElements, residentBlocks(kernel_streamBatchedData<32>), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        dim3 block(device::internals::DefaultBlockDim, 1, 1);
+        dim3 grid = groupGrid<GroupSize>(kernel_streamBatchedData<GroupSize>, numElements);
+        kernel_streamBatchedData<GroupSize>
+            <<<grid, block, 0, stream>>>(baseSrcPtr, baseDstPtr, elementSize, numElements);
+      });
   CHECK_ERR;
 }
 
@@ -99,13 +107,17 @@ template <typename T>
 void Algorithms::accumulateBatchedData(
     const T** baseSrcPtr, T** baseDstPtr, size_t elementSize, size_t numElements, void* streamPtr) {
   auto stream = reinterpret_cast<internals::DeviceStreamT>(streamPtr);
-  withGroupSize(elementSize * sizeof(T), [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    dim3 block(device::internals::DefaultBlockDim, 1, 1);
-    dim3 grid = groupGrid<GroupSize>(kernel_accumulateBatchedData<T, GroupSize>, numElements);
-    kernel_accumulateBatchedData<T, GroupSize>
-        <<<grid, block, 0, stream>>>(baseSrcPtr, baseDstPtr, elementSize, numElements);
-  });
+  withGroupSize(elementSize * sizeof(T),
+                numElements,
+                residentBlocks(kernel_accumulateBatchedData<T, 32>),
+                [&](auto groupSize) {
+                  constexpr int GroupSize = decltype(groupSize)::value;
+                  dim3 block(device::internals::DefaultBlockDim, 1, 1);
+                  dim3 grid =
+                      groupGrid<GroupSize>(kernel_accumulateBatchedData<T, GroupSize>, numElements);
+                  kernel_accumulateBatchedData<T, GroupSize><<<grid, block, 0, stream>>>(
+                      baseSrcPtr, baseDstPtr, elementSize, numElements);
+                });
   CHECK_ERR;
 }
 
@@ -132,13 +144,14 @@ __global__ void
 void Algorithms::touchBatchedMemoryI(
     void** basePtr, size_t elementSize, size_t numElements, bool clean, void* streamPtr) {
   auto stream = reinterpret_cast<internals::DeviceStreamT>(streamPtr);
-  withGroupSize(elementSize, [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    dim3 block(device::internals::DefaultBlockDim, 1, 1);
-    dim3 grid = groupGrid<GroupSize>(kernel_touchBatchedMemory<GroupSize>, numElements);
-    kernel_touchBatchedMemory<GroupSize>
-        <<<grid, block, 0, stream>>>(basePtr, elementSize, clean, numElements);
-  });
+  withGroupSize(
+      elementSize, numElements, residentBlocks(kernel_touchBatchedMemory<32>), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        dim3 block(device::internals::DefaultBlockDim, 1, 1);
+        dim3 grid = groupGrid<GroupSize>(kernel_touchBatchedMemory<GroupSize>, numElements);
+        kernel_touchBatchedMemory<GroupSize>
+            <<<grid, block, 0, stream>>>(basePtr, elementSize, clean, numElements);
+      });
   CHECK_ERR;
 }
 
@@ -160,13 +173,16 @@ template <typename T>
 void Algorithms::setToValue(
     T** out, T value, size_t elementSize, size_t numElements, void* streamPtr) {
   auto stream = reinterpret_cast<internals::DeviceStreamT>(streamPtr);
-  withGroupSize(elementSize * sizeof(T), [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    dim3 block(device::internals::DefaultBlockDim, 1, 1);
-    dim3 grid = groupGrid<GroupSize>(kernel_setToValue<T, GroupSize>, numElements);
-    kernel_setToValue<T, GroupSize>
-        <<<grid, block, 0, stream>>>(out, value, elementSize, numElements);
-  });
+  withGroupSize(elementSize * sizeof(T),
+                numElements,
+                residentBlocks(kernel_setToValue<T, 32>),
+                [&](auto groupSize) {
+                  constexpr int GroupSize = decltype(groupSize)::value;
+                  dim3 block(device::internals::DefaultBlockDim, 1, 1);
+                  dim3 grid = groupGrid<GroupSize>(kernel_setToValue<T, GroupSize>, numElements);
+                  kernel_setToValue<T, GroupSize>
+                      <<<grid, block, 0, stream>>>(out, value, elementSize, numElements);
+                });
   CHECK_ERR;
 }
 
@@ -195,13 +211,14 @@ void Algorithms::copyUniformToScatterI(const void* src,
                                        size_t numElements,
                                        void* streamPtr) {
   auto stream = reinterpret_cast<internals::DeviceStreamT>(streamPtr);
-  withGroupSize(copySize, [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    dim3 block(device::internals::DefaultBlockDim, 1, 1);
-    dim3 grid = groupGrid<GroupSize>(kernel_copyUniformToScatter<GroupSize>, numElements);
-    kernel_copyUniformToScatter<GroupSize>
-        <<<grid, block, 0, stream>>>(src, dst, srcOffset, copySize, numElements);
-  });
+  withGroupSize(
+      copySize, numElements, residentBlocks(kernel_copyUniformToScatter<32>), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        dim3 block(device::internals::DefaultBlockDim, 1, 1);
+        dim3 grid = groupGrid<GroupSize>(kernel_copyUniformToScatter<GroupSize>, numElements);
+        kernel_copyUniformToScatter<GroupSize>
+            <<<grid, block, 0, stream>>>(src, dst, srcOffset, copySize, numElements);
+      });
   CHECK_ERR;
 }
 
@@ -227,13 +244,14 @@ void Algorithms::copyScatterToUniformI(const void** src,
                                        size_t numElements,
                                        void* streamPtr) {
   auto stream = reinterpret_cast<internals::DeviceStreamT>(streamPtr);
-  withGroupSize(copySize, [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    dim3 block(device::internals::DefaultBlockDim, 1, 1);
-    dim3 grid = groupGrid<GroupSize>(kernel_copyScatterToUniform<GroupSize>, numElements);
-    kernel_copyScatterToUniform<GroupSize>
-        <<<grid, block, 0, stream>>>(src, dst, dstOffset, copySize, numElements);
-  });
+  withGroupSize(
+      copySize, numElements, residentBlocks(kernel_copyScatterToUniform<32>), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        dim3 block(device::internals::DefaultBlockDim, 1, 1);
+        dim3 grid = groupGrid<GroupSize>(kernel_copyScatterToUniform<GroupSize>, numElements);
+        kernel_copyScatterToUniform<GroupSize>
+            <<<grid, block, 0, stream>>>(src, dst, dstOffset, copySize, numElements);
+      });
   CHECK_ERR;
 }
 } // namespace device

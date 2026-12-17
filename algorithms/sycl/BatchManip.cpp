@@ -7,6 +7,7 @@
 #include "algorithms/Instantiations.h"
 #include "interfaces/sycl/Internals.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <device.h>
 #include <sycl/sycl.hpp>
@@ -24,6 +25,15 @@ sycl::nd_range<1> groupRange(std::size_t numElements) {
   constexpr auto PerBlock = groupsPerBlock<GroupSize>();
   const std::size_t blocks = (numElements + PerBlock - 1) / PerBlock;
   return sycl::nd_range<1>{blocks * DefaultBlockDim, DefaultBlockDim};
+}
+
+// the work-groups the device keeps resident, as the group size of a launch asks for them: SYCL has
+// no occupancy query, so the compute units of the device stand in (the devices of a node are the
+// same model)
+std::size_t residentGroups(void* streamPtr) {
+  static const std::size_t count = std::max<std::size_t>(
+      1, ((sycl::queue*)streamPtr)->get_device().get_info<sycl::info::device::max_compute_units>());
+  return count;
 }
 
 // the element of the calling work-item's group, and its lane
@@ -48,7 +58,7 @@ void Algorithms::streamBatchedDataI(const void** baseSrcPtr,
     return;
   }
 
-  withGroupSize(elementSize, [&](auto groupSize) {
+  withGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
@@ -73,22 +83,23 @@ void Algorithms::accumulateBatchedData(
     return;
   }
 
-  withGroupSize(elementSize * sizeof(T), [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-      cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
-        const auto element = groupElement<GroupSize>(item);
-        if (element < numElements) {
-          const T* srcElement = baseSrcPtr[element];
-          T* dstElement = baseDstPtr[element];
-          if (srcElement != nullptr && dstElement != nullptr) {
-            groupAccumulate<T, GroupSize, false>(
-                dstElement, srcElement, elementSize, groupLane<GroupSize>(item));
-          }
-        }
+  withGroupSize(
+      elementSize * sizeof(T), numElements, residentGroups(streamPtr), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+          cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+            const auto element = groupElement<GroupSize>(item);
+            if (element < numElements) {
+              const T* srcElement = baseSrcPtr[element];
+              T* dstElement = baseDstPtr[element];
+              if (srcElement != nullptr && dstElement != nullptr) {
+                groupAccumulate<T, GroupSize, false>(
+                    dstElement, srcElement, elementSize, groupLane<GroupSize>(item));
+              }
+            }
+          });
+        });
       });
-    });
-  });
 }
 
 DEVICE_ALGORITHMS_FLOATING_TYPES(DEVICE_ALGORITHMS_INSTANTIATE_ACCUMULATE_BATCHED_DATA)
@@ -100,7 +111,7 @@ void Algorithms::touchBatchedMemoryI(
     return;
   }
 
-  withGroupSize(elementSize, [&](auto groupSize) {
+  withGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
@@ -129,20 +140,22 @@ void Algorithms::setToValue(
     return;
   }
 
-  withGroupSize(elementSize * sizeof(T), [&](auto groupSize) {
-    constexpr int GroupSize = decltype(groupSize)::value;
-    ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-      cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
-        const auto element = groupElement<GroupSize>(item);
-        if (element < numElements) {
-          T* data = out[element];
-          if (data != nullptr) {
-            groupFill<T, GroupSize, false>(data, value, elementSize, groupLane<GroupSize>(item));
-          }
-        }
+  withGroupSize(
+      elementSize * sizeof(T), numElements, residentGroups(streamPtr), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+          cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+            const auto element = groupElement<GroupSize>(item);
+            if (element < numElements) {
+              T* data = out[element];
+              if (data != nullptr) {
+                groupFill<T, GroupSize, false>(
+                    data, value, elementSize, groupLane<GroupSize>(item));
+              }
+            }
+          });
+        });
       });
-    });
-  });
 }
 
 DEVICE_ALGORITHMS_VALUE_TYPES(DEVICE_ALGORITHMS_INSTANTIATE_SET_TO_VALUE)
@@ -158,7 +171,7 @@ void Algorithms::copyUniformToScatterI(const void* src,
     return;
   }
 
-  withGroupSize(copySize, [&](auto groupSize) {
+  withGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
@@ -187,7 +200,7 @@ void Algorithms::copyScatterToUniformI(const void** src,
     return;
   }
 
-  withGroupSize(copySize, [&](auto groupSize) {
+  withGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {

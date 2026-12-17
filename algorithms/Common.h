@@ -245,16 +245,45 @@ constexpr std::size_t WarpElementBytes = 4096;
 constexpr std::size_t MediumElementBytes = 32768;
 constexpr int MediumGroupSize = 256;
 
-// calls launch with the group size for elements of the given size, as an integral_constant
-template <typename F>
-void withGroupSize(std::size_t elementBytes, F&& launch) {
-  if (elementBytes <= WarpElementBytes) {
-    std::forward<F>(launch)(std::integral_constant<int, 32>());
-  } else if (elementBytes <= MediumElementBytes) {
-    std::forward<F>(launch)(std::integral_constant<int, MediumGroupSize>());
-  } else {
+// calls launch with the group size as an integral_constant: the least power of two from Size up
+// that is at least size (a block at most)
+template <int Size, typename F>
+void launchWithGroupSize(int size, F&& launch) {
+  if constexpr (Size >= internals::DefaultBlockDim) {
     std::forward<F>(launch)(std::integral_constant<int, internals::DefaultBlockDim>());
+  } else {
+    if (size <= Size) {
+      std::forward<F>(launch)(std::integral_constant<int, Size>());
+    } else {
+      launchWithGroupSize<Size * 2>(size, std::forward<F>(launch));
+    }
   }
+}
+
+// calls launch with the group size for a batch of numElements elements of the given size, as an
+// integral_constant. The size sets the smallest group: a warp up to 4 KiB, 256 threads up to
+// 32 KiB, a block above. A batch with too few elements to fill the blocks the device keeps
+// resident with such groups takes larger ones, so that it still spreads over the device: the
+// largest power of two up to a block that keeps every element in flight at once, i.e. at most
+// DefaultBlockDim * resident / numElements threads per element (with warps alone, a small batch
+// would sit on a few multiprocessors, each lane working through several chunks).
+template <typename F>
+void withGroupSize(std::size_t elementBytes,
+                   std::size_t numElements,
+                   std::size_t resident,
+                   F&& launch) {
+  int size = 32;
+  if (elementBytes > MediumElementBytes) {
+    size = internals::DefaultBlockDim;
+  } else if (elementBytes > WarpElementBytes) {
+    size = MediumGroupSize;
+  }
+  const std::size_t spread = static_cast<std::size_t>(internals::DefaultBlockDim) * resident /
+                             std::max<std::size_t>(1, numElements);
+  while (size < internals::DefaultBlockDim && static_cast<std::size_t>(size) * 2 <= spread) {
+    size *= 2;
+  }
+  launchWithGroupSize<32>(size, std::forward<F>(launch));
 }
 
 // the groups in a block (a work-group) of DefaultBlockDim threads (host and device: under CUDA,
