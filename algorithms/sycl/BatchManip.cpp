@@ -58,7 +58,7 @@ void Algorithms::streamBatchedDataI(const void** baseSrcPtr,
     return;
   }
 
-  withGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+  withCopyGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
@@ -111,7 +111,7 @@ void Algorithms::touchBatchedMemoryI(
     return;
   }
 
-  withGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+  withCopyGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
@@ -171,7 +171,7 @@ void Algorithms::copyUniformToScatterI(const void* src,
     return;
   }
 
-  withGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+  withCopyGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
@@ -200,7 +200,7 @@ void Algorithms::copyScatterToUniformI(const void** src,
     return;
   }
 
-  withGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+  withCopyGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
     constexpr int GroupSize = decltype(groupSize)::value;
     ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
       cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
