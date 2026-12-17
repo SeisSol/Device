@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #if defined(__ACPP__)
@@ -28,6 +29,7 @@ int blockcount(F&& func, int blocksize = internals::DefaultBlockDim);
 
 #if defined(__ACPP__) || (defined(SYCL_LANGUAGE_VERSION) && defined(__INTEL_LLVM_COMPILER))
 #define DEVICE_DEVICEFUNC inline
+#define DEVICE_HOSTDEVICEFUNC
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   __builtin_nontemporal_store(value, location);
@@ -47,6 +49,7 @@ using LocalInt4 = __attribute__((vector_size(16))) int;
 using LocalInt2 = __attribute__((vector_size(8))) int;
 #elif defined(__CUDACC__) || (defined(__HIP_PLATFORM_NVIDIA__) && defined(__HIP__))
 #define DEVICE_DEVICEFUNC __device__ __forceinline__
+#define DEVICE_HOSTDEVICEFUNC __host__ __device__
 
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
@@ -81,6 +84,7 @@ using LocalInt4 = int4;
 using LocalInt2 = int2;
 #elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP__)
 #define DEVICE_DEVICEFUNC __device__ __forceinline__
+#define DEVICE_HOSTDEVICEFUNC __host__ __device__
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   __builtin_nontemporal_store(value, location);
@@ -114,6 +118,7 @@ using LocalInt4 = __attribute__((vector_size(16))) int;
 using LocalInt2 = __attribute__((vector_size(8))) int;
 #else
 #define DEVICE_DEVICEFUNC
+#define DEVICE_HOSTDEVICEFUNC
 template <typename T>
 DEVICE_DEVICEFUNC void ntstore(T* location, T value) {
   *location = value;
@@ -217,6 +222,152 @@ DEVICE_DEVICEFUNC void imemset(void* dst, std::size_t count, int local, std::siz
     offset += iimemset<int, false>(dst, offset, count, local, stride);
   }
   offset += iimemset<char, false>(dst, offset, count, local, stride);
+}
+
+/*
+ * The batched algorithms let a group of threads work on one element, not a whole block.
+ *
+ * Most batched elements are small: a face trace of SeisSol is a few hundred bytes, a time integral
+ * about 2 KiB. With a block per element, a block has one element in flight at a time, so a launch
+ * runs at the latency of an element per block (the pointer load, then the data) instead of at the
+ * bandwidth; and below DefaultBlockDim * 16 bytes, a block cannot fill one round of 16-byte
+ * accesses, so imemcpy takes 4-byte accesses. A group of 32 threads per element keeps
+ * DefaultBlockDim / 32 elements in flight per block; large elements keep larger groups.
+ *
+ * A lane of a group loads a chunk of its values before it stores any of them. In a loop that
+ * stores each value right after its load, the next load has to wait for the store, since the
+ * destination may alias the source; an element then takes a memory round trip per step of the
+ * group, and the lines of an element arrive one after another. The loads of a chunk are not
+ * guarded: a lane past the end of the element loads its last value again, and only the stores
+ * check the end (with guarded loads, the compiler issued them one by one in some variants).
+ */
+constexpr std::size_t WarpElementBytes = 4096;
+constexpr std::size_t MediumElementBytes = 32768;
+constexpr int MediumGroupSize = 256;
+
+// calls launch with the group size for elements of the given size, as an integral_constant
+template <typename F>
+void withGroupSize(std::size_t elementBytes, F&& launch) {
+  if (elementBytes <= WarpElementBytes) {
+    std::forward<F>(launch)(std::integral_constant<int, 32>());
+  } else if (elementBytes <= MediumElementBytes) {
+    std::forward<F>(launch)(std::integral_constant<int, MediumGroupSize>());
+  } else {
+    std::forward<F>(launch)(std::integral_constant<int, internals::DefaultBlockDim>());
+  }
+}
+
+// the groups in a block (a work-group) of DefaultBlockDim threads (host and device: under CUDA,
+// device code may otherwise only call it with --expt-relaxed-constexpr)
+template <int GroupSize>
+DEVICE_HOSTDEVICEFUNC constexpr std::size_t groupsPerBlock() {
+  static_assert(internals::DefaultBlockDim % GroupSize == 0,
+                "a block holds a whole number of groups");
+  return internals::DefaultBlockDim / GroupSize;
+}
+
+// the position of value k of a chunk for a lane
+template <int GroupSize>
+DEVICE_DEVICEFUNC std::size_t chunkIndex(std::size_t base, int k, int lane) {
+  return base + static_cast<std::size_t>(k) * GroupSize + lane;
+}
+
+// where a lane loads value k of a chunk: past the end of the element, the last value again
+template <int GroupSize>
+DEVICE_DEVICEFUNC std::size_t chunkLoadIndex(std::size_t base, int k, int lane, std::size_t count) {
+  const auto index = chunkIndex<GroupSize>(base, k, lane);
+  return index < count ? index : count - 1;
+}
+
+// copies count values of T within a group, a chunk of them per lane at a time
+template <typename T, int GroupSize, int Chunk>
+DEVICE_DEVICEFUNC void groupCopyAs(void* dst, const void* src, std::size_t count, int lane) {
+  auto* target = reinterpret_cast<T*>(dst);
+  const auto* source = reinterpret_cast<const T*>(src);
+  for (std::size_t base = 0; base < count; base += static_cast<std::size_t>(GroupSize) * Chunk) {
+    T values[Chunk];
+#pragma unroll
+    for (int k = 0; k < Chunk; ++k) {
+      values[k] = ntload(&source[chunkLoadIndex<GroupSize>(base, k, lane, count)]);
+    }
+#pragma unroll
+    for (int k = 0; k < Chunk; ++k) {
+      const auto index = chunkIndex<GroupSize>(base, k, lane);
+      if (index < count) {
+        ntstore(&target[index], values[k]);
+      }
+    }
+  }
+}
+
+// copies bytes within a group, in the widest access that both addresses and the size allow
+// (batched elements are arrays of floats or doubles: there is no tail of narrower accesses); a
+// chunk is up to 64 bytes per lane
+template <int GroupSize>
+DEVICE_DEVICEFUNC void groupCopy(void* dst, const void* src, std::size_t bytes, int lane) {
+  const auto bits = unalignedBits(dst, src) | (bytes & 15U);
+  if (bits % sizeof(LocalInt4) == 0) {
+    groupCopyAs<LocalInt4, GroupSize, 4>(dst, src, bytes / sizeof(LocalInt4), lane);
+  } else if (bits % sizeof(LocalInt2) == 0) {
+    groupCopyAs<LocalInt2, GroupSize, 8>(dst, src, bytes / sizeof(LocalInt2), lane);
+  } else if (bits % sizeof(int) == 0) {
+    groupCopyAs<int, GroupSize, 8>(dst, src, bytes / sizeof(int), lane);
+  } else {
+    groupCopyAs<char, GroupSize, 8>(dst, src, bytes, lane);
+  }
+}
+
+// a load and a store, non-temporal if Streaming (the CUDA and HIP kernels of accumulate and fill
+// have always streamed, the SYCL ones not)
+template <bool Streaming, typename T>
+DEVICE_DEVICEFUNC T groupLoad(const T* location) {
+  if constexpr (Streaming) {
+    return ntload(location);
+  } else {
+    return *location;
+  }
+}
+
+template <bool Streaming, typename T>
+DEVICE_DEVICEFUNC void groupStore(T* location, T value) {
+  if constexpr (Streaming) {
+    ntstore(location, value);
+  } else {
+    *location = value;
+  }
+}
+
+// adds count values of src to those of dst within a group, a chunk of 32 bytes per lane and
+// operand at a time
+template <typename T, int GroupSize, bool Streaming>
+DEVICE_DEVICEFUNC void groupAccumulate(T* dst, const T* src, std::size_t count, int lane) {
+  constexpr int Chunk = sizeof(T) >= 32 ? 1 : static_cast<int>(32 / sizeof(T));
+  for (std::size_t base = 0; base < count; base += static_cast<std::size_t>(GroupSize) * Chunk) {
+    T targets[Chunk];
+    T sources[Chunk];
+#pragma unroll
+    for (int k = 0; k < Chunk; ++k) {
+      const auto index = chunkLoadIndex<GroupSize>(base, k, lane, count);
+      targets[k] = groupLoad<Streaming>(&dst[index]);
+      sources[k] = groupLoad<Streaming>(&src[index]);
+    }
+#pragma unroll
+    for (int k = 0; k < Chunk; ++k) {
+      const auto index = chunkIndex<GroupSize>(base, k, lane);
+      if (index < count) {
+        groupStore<Streaming>(&dst[index], targets[k] + sources[k]);
+      }
+    }
+  }
+}
+
+// sets count values of dst to value within a group
+template <typename T, int GroupSize, bool Streaming>
+DEVICE_DEVICEFUNC void groupFill(T* dst, T value, std::size_t count, int lane) {
+#pragma unroll 4
+  for (std::size_t index = lane; index < count; index += GroupSize) {
+    groupStore<Streaming>(&dst[index], value);
+  }
 }
 
 } // namespace device
