@@ -226,3 +226,68 @@ TEST_F(BatchTransfer, anEmptyBatchIsNoWork) {
 
   SUCCEED();
 }
+
+/**
+ * The batched algorithms let a group of threads work on one element: a warp up to 4 KiB, 256
+ * threads up to 32 KiB, the whole block above. Covers each group size and its edges, element
+ * sizes that leave packed elements on 4-byte boundaries only, a count that does not fill the last
+ * block, more elements than the device keeps groups for (the step to the next element), and a
+ * destination table in another order than the source.
+ */
+TEST_F(BatchTransfer, everyGroupSizeCopiesAndAccumulates) {
+  for (const std::size_t elementSize : {1, 31, 189, 1024, 1025, 8192, 8193}) {
+    for (const std::size_t count : {1, 33, 3000}) {
+      const std::size_t total = elementSize * count;
+      auto* groupSrc = static_cast<float*>(device->api().allocGlobMem(total * sizeof(float)));
+      auto* groupDst = static_cast<float*>(device->api().allocGlobMem(total * sizeof(float)));
+      auto** groupSrcBatch =
+          static_cast<float**>(device->api().allocUnifiedMem(count * sizeof(float*)));
+      auto** groupDstBatch =
+          static_cast<float**>(device->api().allocUnifiedMem(count * sizeof(float*)));
+
+      // entry i goes to slot (i * 7919) % count; 7919 is prime, so this is a permutation
+      const auto slot = [&](std::size_t entry) { return (entry * 7919) % count; };
+      const auto value = [&](std::size_t entry, std::size_t index) {
+        return static_cast<float>((entry * 131 + index) % 4099);
+      };
+      std::vector<float> hostSrc(total);
+      for (std::size_t i = 0; i < count; ++i) {
+        groupSrcBatch[i] = groupSrc + i * elementSize;
+        groupDstBatch[i] = groupDst + slot(i) * elementSize;
+        for (std::size_t j = 0; j < elementSize; ++j) {
+          hostSrc[i * elementSize + j] = value(i, j);
+        }
+      }
+      const std::vector<float> zeroes(total, 0.0F);
+      device->api().copyToAsync(groupSrc, hostSrc.data(), total * sizeof(float), stream);
+      device->api().copyToAsync(groupDst, zeroes.data(), total * sizeof(float), stream);
+
+      device->algorithms().streamBatchedData(
+          const_cast<const float**>(groupSrcBatch), groupDstBatch, elementSize, count, stream);
+      std::vector<float> copied(total, -1);
+      device->api().copyFromAsync(copied.data(), groupDst, total * sizeof(float), stream);
+
+      device->algorithms().accumulateBatchedData(
+          const_cast<const float**>(groupSrcBatch), groupDstBatch, elementSize, count, stream);
+      std::vector<float> summed(total, -1);
+      device->api().copyFromAsync(summed.data(), groupDst, total * sizeof(float), stream);
+      device->api().syncStreamWithHost(stream);
+
+      for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t j = 0; j < elementSize; ++j) {
+          const auto at = slot(i) * elementSize + j;
+          ASSERT_EQ(value(i, j), copied[at]) << "copy, element size " << elementSize << ", count "
+                                             << count << ", entry " << i << ", index " << j;
+          ASSERT_EQ(2 * value(i, j), summed[at])
+              << "sum, element size " << elementSize << ", count " << count << ", entry " << i
+              << ", index " << j;
+        }
+      }
+
+      device->api().freeUnifiedMem(groupDstBatch);
+      device->api().freeUnifiedMem(groupSrcBatch);
+      device->api().freeGlobMem(groupDst);
+      device->api().freeGlobMem(groupSrc);
+    }
+  }
+}
