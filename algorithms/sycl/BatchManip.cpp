@@ -7,12 +7,47 @@
 #include "algorithms/Instantiations.h"
 #include "interfaces/sycl/Internals.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <device.h>
 #include <sycl/sycl.hpp>
 
 using namespace device::internals;
 
 namespace device {
+namespace {
+// (the groups of work-items per element and how they copy: algorithms/Common.h)
+
+// the work-groups of a launch: one group per element, all at once (SYCL has no occupancy query to
+// bound them by)
+template <int GroupSize>
+sycl::nd_range<1> groupRange(std::size_t numElements) {
+  constexpr auto PerBlock = groupsPerBlock<GroupSize>();
+  const std::size_t blocks = (numElements + PerBlock - 1) / PerBlock;
+  return sycl::nd_range<1>{blocks * DefaultBlockDim, DefaultBlockDim};
+}
+
+// the work-groups the device keeps resident, as the group size of a launch asks for them: SYCL has
+// no occupancy query, so the compute units of the device stand in (the devices of a node are the
+// same model)
+std::size_t residentGroups(void* streamPtr) {
+  static const std::size_t count = std::max<std::size_t>(
+      1, ((sycl::queue*)streamPtr)->get_device().get_info<sycl::info::device::max_compute_units>());
+  return count;
+}
+
+// the element of the calling work-item's group, and its lane
+template <int GroupSize>
+std::size_t groupElement(const sycl::nd_item<1>& item) {
+  return item.get_global_id(0) / GroupSize;
+}
+
+template <int GroupSize>
+int groupLane(const sycl::nd_item<1>& item) {
+  return static_cast<int>(item.get_local_id(0) % GroupSize);
+}
+} // namespace
+
 void Algorithms::streamBatchedDataI(const void** baseSrcPtr,
                                     void** baseDstPtr,
                                     size_t elementSize,
@@ -23,21 +58,19 @@ void Algorithms::streamBatchedDataI(const void** baseSrcPtr,
     return;
   }
 
-  auto rng = sycl::nd_range<1>{numElements * device::internals::DefaultBlockDim,
-                               device::internals::DefaultBlockDim};
-
-  ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(rng, [=](sycl::nd_item<> item) {
-      const auto block = item.get_group().get_group_id(0);
-      const void* srcElement = baseSrcPtr[block];
-      void* dstElement = baseDstPtr[block];
-      if (srcElement != nullptr && dstElement != nullptr) {
-        imemcpy(dstElement,
-                srcElement,
-                elementSize,
-                item.get_local_id(0),
-                device::internals::DefaultBlockDim);
-      }
+  withCopyGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+    constexpr int GroupSize = decltype(groupSize)::value;
+    ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+        const auto element = groupElement<GroupSize>(item);
+        if (element < numElements) {
+          const void* srcElement = baseSrcPtr[element];
+          void* dstElement = baseDstPtr[element];
+          if (srcElement != nullptr && dstElement != nullptr) {
+            groupCopy<GroupSize>(dstElement, srcElement, elementSize, groupLane<GroupSize>(item));
+          }
+        }
+      });
     });
   });
 }
@@ -50,20 +83,23 @@ void Algorithms::accumulateBatchedData(
     return;
   }
 
-  auto rng = sycl::nd_range<1>{numElements * device::internals::DefaultBlockDim,
-                               device::internals::DefaultBlockDim};
-
-  ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(rng, [=](sycl::nd_item<> item) {
-      const T* srcElement = baseSrcPtr[item.get_group().get_group_id(0)];
-      T* dstElement = baseDstPtr[item.get_group().get_group_id(0)];
-#pragma unroll 4
-      for (int index = item.get_local_id(0); index < elementSize;
-           index += device::internals::DefaultBlockDim) {
-        dstElement[index] += srcElement[index];
-      }
-    });
-  });
+  withGroupSize(
+      elementSize * sizeof(T), numElements, residentGroups(streamPtr), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+          cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+            const auto element = groupElement<GroupSize>(item);
+            if (element < numElements) {
+              const T* srcElement = baseSrcPtr[element];
+              T* dstElement = baseDstPtr[element];
+              if (srcElement != nullptr && dstElement != nullptr) {
+                groupAccumulate<T, GroupSize, false>(
+                    dstElement, srcElement, elementSize, groupLane<GroupSize>(item));
+              }
+            }
+          });
+        });
+      });
 }
 
 DEVICE_ALGORITHMS_FLOATING_TYPES(DEVICE_ALGORITHMS_INSTANTIATE_ACCUMULATE_BATCHED_DATA)
@@ -75,23 +111,23 @@ void Algorithms::touchBatchedMemoryI(
     return;
   }
 
-  auto rng = sycl::nd_range<1>{numElements * device::internals::DefaultBlockDim,
-                               device::internals::DefaultBlockDim};
-
-  ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(rng, [=](sycl::nd_item<> item) {
-      void* element = basePtr[item.get_group().get_group_id(0)];
-      if (element != nullptr) {
-        if (clean) {
-          imemset(element, elementSize, item.get_local_id(0), device::internals::DefaultBlockDim);
-        } else {
-          imemcpy(element,
-                  element,
-                  elementSize,
-                  item.get_local_id(0),
-                  device::internals::DefaultBlockDim);
+  withCopyGroupSize(elementSize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+    constexpr int GroupSize = decltype(groupSize)::value;
+    ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+        const auto element = groupElement<GroupSize>(item);
+        if (element < numElements) {
+          void* data = basePtr[element];
+          if (data != nullptr) {
+            const int lane = groupLane<GroupSize>(item);
+            if (clean) {
+              imemset(data, elementSize, lane, GroupSize);
+            } else {
+              groupCopy<GroupSize>(data, data, elementSize, lane);
+            }
+          }
         }
-      }
+      });
     });
   });
 }
@@ -104,21 +140,22 @@ void Algorithms::setToValue(
     return;
   }
 
-  auto rng = sycl::nd_range<1>{numElements * device::internals::DefaultBlockDim,
-                               device::internals::DefaultBlockDim};
-  ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(rng, [=](sycl::nd_item<> item) {
-      const auto elementId = item.get_group().get_group_id(0);
-      if (elementId < numElements) {
-        T* element = out[elementId];
-#pragma unroll 4
-        for (int i = item.get_local_id(0); i < elementSize;
-             i += device::internals::DefaultBlockDim) {
-          element[i] = value;
-        }
-      }
-    });
-  });
+  withGroupSize(
+      elementSize * sizeof(T), numElements, residentGroups(streamPtr), [&](auto groupSize) {
+        constexpr int GroupSize = decltype(groupSize)::value;
+        ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+          cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+            const auto element = groupElement<GroupSize>(item);
+            if (element < numElements) {
+              T* data = out[element];
+              if (data != nullptr) {
+                groupFill<T, GroupSize, false>(
+                    data, value, elementSize, groupLane<GroupSize>(item));
+              }
+            }
+          });
+        });
+      });
 }
 
 DEVICE_ALGORITHMS_VALUE_TYPES(DEVICE_ALGORITHMS_INSTANTIATE_SET_TO_VALUE)
@@ -134,22 +171,20 @@ void Algorithms::copyUniformToScatterI(const void* src,
     return;
   }
 
-  auto rng = sycl::nd_range<1>{numElements * device::internals::DefaultBlockDim,
-                               device::internals::DefaultBlockDim};
-
-  ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(rng, [=](sycl::nd_item<> item) {
-      const auto block = item.get_group().get_group_id(0);
-      const void* srcElement =
-          reinterpret_cast<const void*>(&reinterpret_cast<const char*>(src)[block * srcOffset]);
-      void* dstElement = dst[block];
-      if (dstElement != nullptr) {
-        imemcpy(dstElement,
-                srcElement,
-                copySize,
-                item.get_local_id(0),
-                device::internals::DefaultBlockDim);
-      }
+  withCopyGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+    constexpr int GroupSize = decltype(groupSize)::value;
+    ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+        const auto element = groupElement<GroupSize>(item);
+        if (element < numElements) {
+          const void* srcElement = reinterpret_cast<const void*>(
+              &reinterpret_cast<const char*>(src)[element * srcOffset]);
+          void* dstElement = dst[element];
+          if (dstElement != nullptr) {
+            groupCopy<GroupSize>(dstElement, srcElement, copySize, groupLane<GroupSize>(item));
+          }
+        }
+      });
     });
   });
 }
@@ -165,21 +200,20 @@ void Algorithms::copyScatterToUniformI(const void** src,
     return;
   }
 
-  auto rng = sycl::nd_range<1>{numElements * device::internals::DefaultBlockDim,
-                               device::internals::DefaultBlockDim};
-
-  ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(rng, [=](sycl::nd_item<> item) {
-      const auto block = item.get_group().get_group_id(0);
-      const void* srcElement = src[block];
-      void* dstElement = reinterpret_cast<void*>(&reinterpret_cast<char*>(dst)[block * dstOffset]);
-      if (srcElement != nullptr) {
-        imemcpy(dstElement,
-                srcElement,
-                copySize,
-                item.get_local_id(0),
-                device::internals::DefaultBlockDim);
-      }
+  withCopyGroupSize(copySize, numElements, residentGroups(streamPtr), [&](auto groupSize) {
+    constexpr int GroupSize = decltype(groupSize)::value;
+    ((sycl::queue*)streamPtr)->submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(groupRange<GroupSize>(numElements), [=](sycl::nd_item<1> item) {
+        const auto element = groupElement<GroupSize>(item);
+        if (element < numElements) {
+          const void* srcElement = src[element];
+          void* dstElement =
+              reinterpret_cast<void*>(&reinterpret_cast<char*>(dst)[element * dstOffset]);
+          if (srcElement != nullptr) {
+            groupCopy<GroupSize>(dstElement, srcElement, copySize, groupLane<GroupSize>(item));
+          }
+        }
+      });
     });
   });
 }
