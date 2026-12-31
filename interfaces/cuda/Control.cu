@@ -14,7 +14,7 @@
 #include <thread>
 
 #ifdef PROFILING_ENABLED
-#include <nvToolsExt.h>
+#include <nvtx3/nvToolsExt.h>
 #endif
 
 #include "CudaWrappedAPI.h"
