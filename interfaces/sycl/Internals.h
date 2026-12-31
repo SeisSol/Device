@@ -36,6 +36,15 @@ inline sycl::nd_range<1> computeExecutionRange1D(const size_t targetWorkGroupSiz
   return sycl::nd_range<>{{factor * targetWorkGroupSize}, {targetWorkGroupSize}};
 }
 
+/// whether a graph records what gets submitted to the queue
+inline bool recording([[maybe_unused]] const sycl::queue& queue) {
+#ifdef SYCL_EXT_ONEAPI_GRAPH
+  return queue.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+#else
+  return false;
+#endif
+}
+
 } // namespace device::internals
 
 #endif // SEISSOLDEVICE_INTERFACES_SYCL_INTERNALS_H_
