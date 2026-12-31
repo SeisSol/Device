@@ -8,7 +8,9 @@
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <thread>
 #include <vector>
 
 using namespace device;
@@ -257,6 +259,60 @@ TEST_F(Streams, hostFunctionRunsAfterPrecedingWork) {
   device->api().freeGlobMem(buffer);
   device->api().freePinnedMem(target);
   device->api().freePinnedMem(source);
+}
+
+TEST_F(Streams, streamsWaitForWorkBehindHostFunctions) {
+  // Two streams that wait for each other, each with a host function of its own still to come, while
+  // timed events get recorded: neither the runtime nor the device may come to a standstill.
+  constexpr int Rounds = 50;
+
+  auto* other = static_cast<float*>(device->api().allocGlobMem(ArraySize * sizeof(float)));
+  auto* done = device->api().createEvent();
+  auto* start = device->api().createEvent(true);
+  auto* end = device->api().createEvent(true);
+
+  // the calls on each stream, and those that did not come in the order of the stream
+  int calls[2] = {0, 0};
+  int outOfOrder[2] = {0, 0};
+  const auto work = [&](int number, void* stream, float* array, int round) {
+    device->api().recordEventOnStream(start, stream);
+    device->algorithms().fillArray(array, -1.0F, ArraySize, stream);
+    device->api().streamHostFunction(stream, [&calls, &outOfOrder, number, round]() {
+      // slow enough that the host is certain to run ahead of the functions
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+      outOfOrder[number] += calls[number] == round ? 0 : 1;
+      ++calls[number];
+    });
+    device->algorithms().fillArray(array, static_cast<float>(round), ArraySize, stream);
+    device->api().recordEventOnStream(end, stream);
+  };
+
+  for (int round = 0; round < Rounds; ++round) {
+    work(0, streamB, other, round);
+    device->api().recordEventOnStream(done, streamB);
+
+    work(1, streamA, devArray, round);
+    device->api().syncStreamWithEvent(streamA, done);
+    device->algorithms().fillArray(devArray, static_cast<float>(round + 1), ArraySize, streamA);
+    device->api().recordEventOnStream(done, streamA);
+
+    device->api().syncStreamWithEvent(streamB, done);
+  }
+  device->api().syncStreamWithHost(streamA);
+  device->api().syncStreamWithHost(streamB);
+
+  for (int number = 0; number < 2; ++number) {
+    EXPECT_EQ(Rounds, calls[number]);
+    EXPECT_EQ(0, outOfOrder[number]);
+  }
+  for (const auto value : download(streamA)) {
+    ASSERT_EQ(static_cast<float>(Rounds), value);
+  }
+
+  device->api().destroyEvent(end);
+  device->api().destroyEvent(start);
+  device->api().destroyEvent(done);
+  device->api().freeGlobMem(other);
 }
 
 TEST_F(Streams, streamWorkIsDoneAfterSync) {
