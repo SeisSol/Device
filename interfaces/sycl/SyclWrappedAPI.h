@@ -44,7 +44,13 @@
   handle.DEVICE_SYCL_DIRECT_OPERATION_NAME([=](...) {});
 #elif defined(SYCL_EXT_ONEAPI_ENQUEUE_BARRIER)
 #define DEVICE_SYCL_EMPTY_OPERATION(handle) handle.ext_oneapi_barrier();
-#define DEVICE_SYCL_EMPTY_OPERATION_WITH_EVENT(handle, event) handle.ext_oneapi_barrier({event});
+// State the event as a dependency, too: the scheduler of DPC++ (all releases until 2026) does not
+// see the wait list of a barrier. If a host task holds back the work of the event, the runtime then
+// enqueues that work at once and waits for the host task, while it holds a lock which the thread
+// of the host tasks needs to go on: a deadlock.
+#define DEVICE_SYCL_EMPTY_OPERATION_WITH_EVENT(handle, event)                                      \
+  handle.depends_on(event);                                                                        \
+  handle.ext_oneapi_barrier({event});
 #else
 #define DEVICE_SYCL_EMPTY_OPERATION(handle) handle.single_task([=]() {});
 #define DEVICE_SYCL_EMPTY_OPERATION_WITH_EVENT(handle, event)                                      \

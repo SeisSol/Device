@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "Internals.h"
 #include "SyclWrappedAPI.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <sycl/sycl.hpp>
 
 using namespace device;
+using namespace device::internals;
 
 void* ConcreteAPI::getDefaultStream() { return &(this->currentQueueBuffer().getDefaultQueue()); }
 
@@ -56,15 +58,26 @@ bool ConcreteAPI::isStreamWorkDone(void* streamPtr) {
 void ConcreteAPI::streamHostFunction(void* streamPtr, const std::function<void()>& function) {
   auto* queuePtr = static_cast<sycl::queue*>(streamPtr);
 
-#ifdef __ACPP__
+#ifndef __ACPP__
+  if (recording(*queuePtr)) {
+    // a graph that is being recorded cannot be waited for, but it takes the function over
+    queuePtr->submit([&](sycl::handler& h) { h.host_task([=]() { function(); }); });
+    return;
+  }
+#endif
+
+  // Wait for the operations before the function here, and run it right away.
+  //
   // AdaptiveCpp has no host_task, and it evaluates a custom operation when it is submitted, not
   // once the operations before it on the queue have completed (cf. its
-  // doc/enqueue-custom-operation.md). Hence, wait for them here and run the function right away.
+  // doc/enqueue-custom-operation.md).
+  //
+  // DPC++ has one, but holds back all later operations of the queue until the function has run, and
+  // then submits them from a thread of its own. Meanwhile, the events with timing append to the
+  // same command list of Level Zero past the runtime (see ZeTimestamps). But only one thread at a
+  // time may use a command list: on a Max 1550, the work on the list then never completed.
   this->currentQueueBuffer().syncQueueWithHost(queuePtr);
   function();
-#else
-  queuePtr->submit([&](sycl::handler& h) { h.host_task([=]() { function(); }); });
-#endif
 }
 
 void ConcreteAPI::streamWaitMemory(void* streamPtr, uint32_t* location, uint32_t value) {
